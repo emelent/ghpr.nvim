@@ -171,6 +171,26 @@ function M.content(repo, root, sha, path, cb)
   end))
 end
 
+-- Whether the clone at root has the pull request checked out:
+-- "ok" (local commits on top are fine), "behind" (right branch, older commit)
+-- or "missing".
+function M.checkout_state(root, pr, cb)
+  if not root then
+    return cb("missing")
+  end
+  local function git(args, done)
+    vim.system(vim.list_extend({ "git", "-C", root }, args), { text = true }, vim.schedule_wrap(done))
+  end
+  git({ "merge-base", "--is-ancestor", pr.headRefOid, "HEAD" }, function(res)
+    if res.code == 0 then
+      return cb("ok")
+    end
+    git({ "branch", "--show-current" }, function(branch)
+      cb(vim.trim(branch.stdout or "") == pr.headRefName and "behind" or "missing")
+    end)
+  end)
+end
+
 function M.threads(repo, number, cb)
   local selection = [[id isResolved isOutdated path line originalLine diffSide subjectType
     comments(first: 100) { nodes { databaseId body createdAt url author { login } } }]]

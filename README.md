@@ -18,6 +18,10 @@ a recent Neovim (tested on 0.13). With lazy.nvim:
 
 ## Use
 
+Check out the pull request's branch first (`gh pr checkout 42`). The diff itself
+comes from GitHub, but `o` opens your working copy, so it only matches on that
+branch. ghpr warns when it is not checked out, or is behind.
+
 ```
 :Ghpr                 pick from this repository's open pull requests
 :Ghpr merged          or closed, all
@@ -39,8 +43,7 @@ Press `?` in a review for every key. The main ones:
 | `<Tab>`, `q` | switch between tree and diff, close |
 
 In the comment window `:w` or `<C-s>` sends and `q` cancels. Comments are posted
-at once, not collected into a pending review. `o` opens your working copy, so
-lines only match when the branch is checked out.
+at once, not collected into a pending review.
 
 ## Configure
 

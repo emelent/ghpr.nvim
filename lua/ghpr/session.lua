@@ -192,6 +192,7 @@ function Session:loaded(got)
   end
   self.pr, self.files, self.threads, self.viewed = got.pr, got.files, got.threads, got.viewed
   self.root_node = tree.build(self.files)
+  self:check_checkout()
   self.order = {}
   for _, item in ipairs(tree.flatten(self.root_node, {})) do
     if item.node.index then
@@ -234,6 +235,23 @@ function Session:loaded(got)
       self:load_contents()
     end)
   end
+end
+
+-- Warns when the working copy is not the code under review.
+function Session:check_checkout()
+  gh.checkout_state(self.root, self.pr, function(state)
+    if self.closed then
+      return
+    end
+    self.checkout = state
+    self:draw_tree()
+    if state == "missing" then
+      -- One short line: anything longer brings up the "Press ENTER" prompt.
+      notify(("PR branch not checked out, run: gh pr checkout %d"):format(self.number), vim.log.levels.WARN)
+    elseif state == "behind" then
+      notify("Your branch is behind the PR, run: git pull", vim.log.levels.WARN)
+    end
+  end)
 end
 
 function Session:reload_threads()
@@ -676,6 +694,11 @@ function Session:header()
     { { ("%s · @%s"):format(state, pr.author and pr.author.login or "ghost"), "GhprMuted" } },
     { { ("%s ← %s"):format(pr.baseRefName, pr.headRefName), "GhprMuted" } },
   }
+  if self.checkout == "missing" then
+    out[#out + 1] = { { "! branch not checked out", "GhprThreadOpen" } }
+  elseif self.checkout == "behind" then
+    out[#out + 1] = { { "! branch behind, git pull", "GhprThreadOpen" } }
+  end
   if #approved > 0 then
     out[#out + 1] = { { "✓ " .. table.concat(approved, ", "), "GhprApproved" } }
   end
@@ -932,6 +955,7 @@ function Session:edit_file()
   vim.cmd("tab drop " .. vim.fn.fnameescape(path))
   api.nvim_win_set_cursor(0, { math.min(line, api.nvim_buf_line_count(0)), 0 })
   vim.cmd("normal! zz")
+  self:check_checkout() -- the branch may have been switched since loading
 end
 
 ---------------------------------------------------------------------------

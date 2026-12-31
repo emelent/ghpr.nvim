@@ -76,6 +76,33 @@ test("wrap", function()
   check(wrap("", 10), { "" })
 end)
 
+test("checkout state", function()
+  local root = vim.fn.tempname()
+  vim.fn.mkdir(root, "p")
+  local function git(...)
+    local r = vim.system({ "git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ... }, { text = true }):wait()
+    assert(r.code == 0, r.stderr)
+    return vim.trim(r.stdout)
+  end
+  local function state(oid)
+    local got
+    gh.checkout_state(root, { headRefOid = oid, headRefName = "feat" }, function(s) got = s end)
+    vim.wait(5000, function() return got end, 5)
+    return got
+  end
+  git("init", "-q", "-b", "main")
+  git("commit", "-q", "--allow-empty", "-m", "one")
+  git("checkout", "-q", "-b", "feat")
+  git("commit", "-q", "--allow-empty", "-m", "two")
+  local head = git("rev-parse", "HEAD")
+  check(state(head), "ok")
+  git("commit", "-q", "--allow-empty", "-m", "local work")
+  check(state(head), "ok", "ahead")
+  check(state(("1"):rep(40)), "behind", "commit not fetched yet")
+  git("checkout", "-q", "main")
+  check(state(head), "missing")
+end)
+
 -- The whole UI against a fake GitHub.
 local calls = {}
 local function fake()
@@ -87,6 +114,7 @@ local function fake()
     baseRefOid = "b", headRefName = "feat", headRefOid = "h", author = { login = "bob" }, latestReviews = { { author = { login = "amy" }, state = "APPROVED" } } }) end
   gh.files = function(_, _, cb) cb(nil, diff.parse(sample)) end
   gh.threads = function(_, _, cb) cb(nil, { thread("T1", 2), thread("T2", nil, { outdated = true, original_line = 5 }), thread("T3", 11, { resolved = true }) }) end
+  gh.checkout_state = function(_, _, cb) cb("missing") end
   gh.viewed = function(_, _, cb) cb(nil, {}) end
   gh.current_user = function(cb) cb(nil, "me") end
   gh.merge_base = function(_, _, _, cb) cb(nil, "base") end
@@ -103,6 +131,8 @@ test("review session", function()
   local s = require("ghpr").open("o/r", 1)
   local function goto_line(side, num) vim.api.nvim_set_current_win(s.main_win); s:goto_row(diff.find_row(s.rows, side, num)) end
   check(s:current().path, "src/app/main.lua")
+  local header = table.concat(vim.api.nvim_buf_get_lines(s.tree_buf, 0, 6, false), "\n")
+  check(header:find("branch not checked out", 1, true) ~= nil, true, "warning in the header")
   check(#s.placed[1], 1, "outdated thread sits on the file row")
   local ns = vim.api.nvim_get_namespaces()
   check(#vim.api.nvim_buf_get_extmarks(s.main_buf, ns.ghpr_syntax, 0, -1, {}) > 5, true, "syntax colours")
