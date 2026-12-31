@@ -38,6 +38,7 @@ Press `?` in a review for every key. The main ones:
 | `J` / `K` | next / previous change |
 | `]t` / `[t`, `]f` / `[f` | next / previous thread, file |
 | `c` | comment on the line or selection; on the first row, on the file |
+| `T` | list every thread, to jump to, reply to or resolve |
 | `r` `x` `e` `d` | reply, resolve / reopen, edit, delete |
 | `a` / `A` | write or edit a private note on the line / list your notes |
 | `o` | open the real file at this line, in another tab |
@@ -51,6 +52,9 @@ In the tree, viewed files are green and partly viewed directories amber.
 
 In the comment window `:w` or `<C-s>` sends and `q` cancels. Comments are posted
 at once, not collected into a pending review.
+
+The thread list also has the threads whose file is no longer in the diff; `<CR>`
+shows those by themselves. Comments on the conversation page are not listed.
 
 Notes are for yourself and are never sent to GitHub. They show under the line
 with a `⚑`, and the tree counts them per file. In the list, `<CR>` goes to the
@@ -104,6 +108,7 @@ opts = {
       review = "v",
       pr_comment = "C",
       notes = "A",
+      threads = "T",
       browser = "O",
       refresh = "R",
       help = { "?", "g?" },

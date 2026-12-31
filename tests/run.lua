@@ -351,6 +351,65 @@ test("notes", function()
   s:quit()
 end)
 
+test("thread list", function()
+  fake()
+  local said, real = {}, gh.threads
+  vim.notify = function(msg) said[#said + 1] = msg end
+  local resolved = false
+  gh.threads = function(r, n, cb)
+    real(r, n, function(_, list)
+      list[1].resolved = resolved
+      list[#list + 1] = { id = "T0", path = "gone.lua", line = 3, side = "RIGHT", resolved = false,
+        comments = { { id = 8, author = "amy", body = "why?", created = "2026-01-02T03:04:05Z" }, { id = 9, author = "me", body = "x", created = "2026-01-02T03:04:05Z" } } }
+      list[#list + 1] = { id = "T4", path = "café.txt", line = 1, side = "RIGHT", resolved = false, comments = { { id = 10, author = "amy", body = "hm", created = "2026-01-02T03:04:05Z" } } }
+      cb(nil, list)
+    end)
+  end
+  local s = require("ghpr").open("o/r", 1)
+  local function lines() return vim.api.nvim_buf_get_lines(0, 0, -1, false) end
+  s:goto_row(1)
+  press("T")
+  check(vim.bo.filetype, "ghpr-threads")
+  check(vim.tbl_map(function(t) return t.id end, s:sorted_threads()), { "T2", "T1", "T3", "T4", "T0" })
+  check(lines()[1], "src/app/main.lua  ● open  outdated, was line 5")
+  check({ lines()[4], lines()[5] }, { "src/app/main.lua:2  ● open", "  @me hello **there**" })
+  check({ lines()[13], lines()[14] }, { "gone.lua:3  ● open  no longer in the diff", "  @amy why?  +1 reply" })
+
+  press("j")
+  resolved = true
+  press("x")
+  check(calls[#calls], { "set_resolved", "T1", true })
+  check(vim.api.nvim_get_current_line(), "src/app/main.lua:2  ✓ resolved", "stays open, up to date")
+  press("<CR>")
+  check(vim.api.nvim_get_current_win(), s.main_win)
+  check(s.rows[s:cursor_row()].line.new, 2)
+  press("T")
+  check(vim.api.nvim_get_current_line(), "src/app/main.lua:2  ✓ resolved", "begins on the thread under the cursor")
+  press("2j<CR>")
+  check({ s:current().path, s.rows[s:cursor_row()].line.new }, { "café.txt", 1 }, "jumps across files")
+
+  press("Tjr")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "because" })
+  press("<C-s>")
+  vim.wait(20)
+  check(calls[#calls], { "reply", "o/r", 1, 8, "because" }, "reply without its file in the diff")
+  press("Tj<CR>")
+  check(table.concat(lines(), "\n"):find("why?", 1, true) ~= nil, true, "shown by itself")
+  press("q")
+  check(vim.api.nvim_get_current_win(), s.main_win)
+
+  gh.set_resolved = function(_, _, cb) cb("no permission") end
+  press("Tx")
+  check(said[#said], "GitHub refused: no permission")
+  check(vim.api.nvim_get_current_line(), "café.txt:1  ● open", "back to how it was")
+  press("q")
+  gh.threads = function(_, _, cb) cb(nil, {}) end
+  press("R")
+  press("T")
+  check(said[#said], "No review threads yet")
+  s:quit()
+end)
+
 local failed = 0
 for _, t in ipairs(tests) do
   local ok, err = xpcall(t[2], debug.traceback)

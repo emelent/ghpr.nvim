@@ -348,6 +348,7 @@ function Session:reload_threads()
       self:draw_threads()
     end
     self:draw_tree()
+    self:update_thread_list()
   end)
 end
 
@@ -1367,26 +1368,40 @@ end
 
 function Session:reply()
   self:with_thread(function(t)
-    input.open({ title = "Reply to @" .. t.comments[1].author }, function(body, reopen)
-      gh.reply(self.repo, self.number, t.comments[1].id, body, self:after("Reply added", reopen))
-    end)
+    self:reply_to(t)
+  end)
+end
+
+function Session:reply_to(t)
+  input.open({ title = "Reply to @" .. t.comments[1].author }, function(body, reopen)
+    gh.reply(self.repo, self.number, t.comments[1].id, body, self:after("Reply added", reopen))
   end)
 end
 
 function Session:resolve()
   self:with_thread(function(t)
-    if t.busy then
-      return
-    end
-    t.busy = t.resolved and "reopening" or "resolving"
-    self:draw_threads()
-    gh.set_resolved(t.id, not t.resolved, function(err)
-      t.busy = nil
-      if not self.closed then
+    self:toggle_resolved(t)
+  end)
+end
+
+function Session:toggle_resolved(t)
+  if t.busy then
+    return
+  end
+  local function draw()
+    if not self.closed then
+      if self:current() then
         self:draw_threads()
       end
-      self:after(t.resolved and "Thread reopened" or "Thread resolved")(err)
-    end)
+      self:update_thread_list()
+    end
+  end
+  t.busy = t.resolved and "reopening" or "resolving"
+  draw()
+  gh.set_resolved(t.id, not t.resolved, function(err)
+    t.busy = nil
+    draw()
+    self:after(t.resolved and "Thread reopened" or "Thread resolved")(err)
   end)
 end
 
@@ -1444,6 +1459,90 @@ function Session:show_thread()
   elseif (self.rows[self:cursor_row()] or {}).kind == "gap" then
     self:toggle_full()
   end
+end
+
+-- In the order of the tree; threads on files that left the diff come last.
+function Session:sorted_threads()
+  local rank, at = self:file_ranks(), {}
+  for i, t in ipairs(self.threads) do
+    at[t] = i
+  end
+  local list = vim.list_slice(self.threads)
+  table.sort(list, function(a, b)
+    local x, y = rank[a.path] or math.huge, rank[b.path] or math.huge
+    if x ~= y then
+      return x < y
+    elseif a.path ~= b.path then
+      return a.path < b.path
+    elseif a.line ~= b.line then
+      return (a.line or 0) < (b.line or 0)
+    end
+    return at[a] < at[b]
+  end)
+  return list
+end
+
+function Session:goto_thread(t)
+  for _, index in ipairs(self.order) do
+    if self.files[index].path == t.path then
+      self:show_file(index)
+      for row, placed in pairs(self.placed) do
+        if vim.tbl_contains(placed, t) then
+          self:goto_row(row)
+        end
+      end
+      local left = self.split and t.side == "LEFT" and t.line and valid_win(self.left_win)
+      return api.nvim_set_current_win(left and self.left_win or self.main_win)
+    end
+  end
+  -- Its file is not in the diff any more, so show the thread by itself. In
+  -- focus, or the cursor's move out of the list would close it again.
+  api.nvim_set_current_win(threads.float({ t }))
+end
+
+function Session:update_thread_list()
+  if self.thread_list then
+    self.thread_list.update(self:sorted_threads())
+  end
+end
+
+function Session:list_threads()
+  if not self.pr then
+    return
+  end
+  if #self.threads == 0 then
+    return notify("No review threads yet")
+  end
+  local rank, list = self:file_ranks(), self:sorted_threads()
+  -- Begin on the thread under the cursor, if there is one.
+  local here = not self:in_tree() and self.placed[self:cursor_row()]
+  local start
+  for i, t in ipairs(list) do
+    if here and t == here[1] then
+      start = i
+    end
+  end
+  self.thread_list = threads.list(list, {
+    title = "Threads on " .. self.key,
+    start = start,
+    gone = function(t)
+      return not rank[t.path]
+    end,
+  }, {
+    open = function(t)
+      -- The list may have been reloaded since: find the thread by its id.
+      for _, now in ipairs(self.threads) do
+        t = now.id == t.id and now or t
+      end
+      self:goto_thread(t)
+    end,
+    reply = function(t)
+      self:reply_to(t)
+    end,
+    resolve = function(t)
+      self:toggle_resolved(t)
+    end,
+  })
 end
 
 ---------------------------------------------------------------------------
@@ -1521,12 +1620,18 @@ function Session:note()
   self:write_note(note)
 end
 
--- In the order of the tree; notes on files that are gone come last.
-function Session:sorted_notes()
+-- Each path's place in the tree.
+function Session:file_ranks()
   local rank = {}
   for i, index in ipairs(self.order) do
     rank[self.files[index].path] = i
   end
+  return rank
+end
+
+-- In the order of the tree; notes on files that are gone come last.
+function Session:sorted_notes()
+  local rank = self:file_ranks()
   local list = vim.list_slice(self.my_notes)
   table.sort(list, function(a, b)
     if a.path ~= b.path then
@@ -1647,6 +1752,7 @@ local labels = {
   show_thread = "Show the whole thread, or the unchanged lines",
   note = "Write or edit your private note on the line",
   notes = "List your notes",
+  threads = "List the review threads",
   focus = "Switch between tree and diff",
   open = "Open the file / fold the directory",
   collapse = "Fold the directory",
@@ -1769,6 +1875,7 @@ function Session:map_keys()
     full = { "toggle_full" },
     refresh = { "load" },
     notes = { "list_notes" },
+    threads = { "list_threads" },
   }
   local function map(bufs, group)
     for name, keys in pairs(config.options.keys[group]) do

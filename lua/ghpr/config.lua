@@ -43,6 +43,7 @@ M.defaults = {
       review = "v",
       pr_comment = "C",
       notes = "A",
+      threads = "T",
       browser = "O",
       refresh = "R",
       help = { "?", "g?" },

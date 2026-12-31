@@ -1,4 +1,6 @@
 -- Review threads as virtual lines below the code, and in full in a float.
+local list = require("ghpr.list")
+
 local M = {}
 
 -- Word-wraps one line of text to a display width.
@@ -88,9 +90,9 @@ function M.virt_lines(t, width, max)
   return lines
 end
 
-function M.float(list)
+function M.float(shown)
   local lines = {}
-  for _, t in ipairs(list) do
+  for _, t in ipairs(shown) do
     lines[#lines + 1] = "# " .. (t.resolved and "Resolved" or "Open") .. " thread"
     for _, c in ipairs(t.comments) do
       vim.list_extend(lines, { "", ("**@%s** · %s"):format(c.author, c.created:sub(1, 16):gsub("T", " ")), "" })
@@ -105,6 +107,54 @@ function M.float(list)
     focus_id = "ghpr_thread",
   })
   return win
+end
+
+-- A window listing threads. opts: title, start, gone(thread): whether its file
+-- left the diff. actions: open, reply and resolve, each called with a thread.
+function M.list(all, opts, actions)
+  return list.open(all, {
+    title = opts.title,
+    footer = "<CR> go there · r reply · x resolve / reopen · q close",
+    filetype = "ghpr-threads",
+    start = opts.start,
+    render = function(t)
+      local where, remark = t.path, nil
+      if t.line then
+        where = ("%s:%d%s"):format(t.path, t.line, t.side == "LEFT" and " (removed)" or "")
+      elseif not t.on_file then
+        remark = ("outdated, was line %s"):format(t.original_line or "?")
+      end
+      if opts.gone(t) then
+        remark = "no longer in the diff"
+      end
+      local head = { { where, t.resolved and "GhprMuted" or "GhprTitle" }, { "  " }, state_chunk(t) }
+      if remark then
+        head[#head + 1] = { "  " .. remark, "GhprMuted" }
+      end
+      local c = t.comments[1]
+      if not c then
+        return { head, { { "  (empty thread)", "GhprMuted" } } }
+      end
+      local text = { { "  @" .. c.author, "GhprThreadAuthor" }, { " " .. body_lines(c)[1], t.resolved and "GhprMuted" or "GhprThreadBody" } }
+      local more = #t.comments - 1
+      if more > 0 then
+        text[#text + 1] = { ("  +%d repl%s"):format(more, more == 1 and "y" or "ies"), "GhprMuted" }
+      end
+      return { head, text }
+    end,
+    keys = {
+      { { "<CR>", "l", "<2-LeftMouse>" }, "Go to the thread", function(t, window)
+        window.close()
+        actions.open(t)
+      end },
+      { { "r" }, "Reply", function(t, window)
+        window.close()
+        actions.reply(t)
+      end },
+      { { "x" }, "Resolve / reopen", actions.resolve },
+    },
+    close = { "q", "<Esc>", "T" },
+  })
 end
 
 return M
