@@ -198,16 +198,86 @@ local function pair(lines, rows)
   end
 end
 
+local vdiff = vim.text and vim.text.diff or vim.diff
+
+local function tokens(s)
+  local out, pos, i = {}, {}, 1
+  while i <= #s do
+    local _, e = s:find("^[%w_\128-\255]+", i)
+    if not e then
+      _, e = s:find("^%s+", i)
+    end
+    e = e or i
+    out[#out + 1], pos[#pos + 1] = s:sub(i, e), i - 1
+    i = e + 1
+  end
+  pos[#pos + 1] = #s
+  return out, pos
+end
+
+-- Byte ranges that differ between two lines, or nil when they have too little
+-- in common for word highlights to help.
+function M.words(old, new)
+  if old == "" or new == "" or #old > 500 or #new > 500 or old == new then
+    return nil
+  end
+  local a, pa = tokens(old)
+  local b, pb = tokens(new)
+  local ok, idx = pcall(vdiff, table.concat(a, "\n") .. "\n", table.concat(b, "\n") .. "\n", { result_type = "indices" })
+  if not ok then
+    return nil
+  end
+  local ra, rb, changed = {}, {}, 0
+  for _, h in ipairs(idx) do
+    if h[2] > 0 then
+      local s, e = pa[h[1]], pa[h[1] + h[2]]
+      ra[#ra + 1] = { s, e }
+      changed = changed + e - s
+    end
+    if h[4] > 0 then
+      local s, e = pb[h[3]], pb[h[3] + h[4]]
+      rb[#rb + 1] = { s, e }
+      changed = changed + e - s
+    end
+  end
+  if changed > 0.7 * (#old + #new) then
+    return nil
+  end
+  return ra, rb
+end
+
+-- Sets `words` on the lines of a hunk that replace one another.
+local function mark_words(hunk)
+  if hunk.marked then
+    return
+  end
+  hunk.marked = true
+  local rows = {}
+  pair(hunk.lines, rows)
+  for _, r in ipairs(rows) do
+    local l, n = r.left, r.right
+    if l and n and l ~= n then
+      l.words, n.words = M.words((l.text:gsub("\r$", "")), (n.text:gsub("\r$", "")))
+    end
+  end
+end
+
 -- One row per buffer line. Row 1 stands for the file as a whole: it carries
 -- file comments and threads that no longer map to a line.
---   { kind = "file"|"hunk"|"info", text } or
+--   { kind = "file", text, name } (name: how many bytes of the text it takes) or
+--   { kind = "hunk", text, hunk } / { kind = "gap"|"info", text } or
 --   { kind = "line", line } inline / { kind = "line", left, right } split
 function M.rows(file, opts)
   local name = file.path
   if file.status == "renamed" then
     name = file.old_path .. " → " .. file.path
   end
-  local rows = { { kind = "file", text = ("%s  (%s)"):format(name, file.status) } }
+  name = name:gsub("%c", "?")
+  local label = ({ added = " (new)", deleted = " (deleted)" })[file.status] or ""
+  local rows = { { kind = "file", text = name .. label, name = #name } }
+  for _, h in ipairs(file.hunks) do
+    mark_words(h)
+  end
   local function add(lines)
     if opts.split then
       pair(lines, rows)
@@ -226,9 +296,16 @@ function M.rows(file, opts)
   elseif opts.content and file.status ~= "added" and file.status ~= "deleted" then
     add(M.expand(file, opts.content))
   else
-    for _, h in ipairs(file.hunks) do
-      rows[#rows + 1] = { kind = "hunk", text = h.header }
+    local consumed = 0
+    for i, h in ipairs(file.hunks) do
+      local first = h.old_count == 0 and h.old_start + 1 or h.old_start
+      local gap = first - 1 - consumed
+      if gap > 0 then
+        rows[#rows + 1] = { kind = "gap", text = ("▸ %d unchanged line%s"):format(gap, gap == 1 and "" or "s") }
+      end
+      rows[#rows + 1] = { kind = "hunk", text = h.header, hunk = i }
       add(h.lines)
+      consumed = first - 1 + h.old_count
     end
   end
   return rows

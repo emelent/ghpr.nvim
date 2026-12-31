@@ -1,8 +1,8 @@
--- A floating markdown buffer to write a comment in. :w or <C-s> sends it,
+-- A floating markdown buffer to write a comment or note in. :w or <C-s> sends it,
 -- q cancels.
 local M = {}
 
--- opts: title, text, allow_empty
+-- opts: title, text, allow_empty, verb ("send")
 -- on_submit(body, reopen): call reopen() if sending failed, to get the text back.
 function M.open(opts, on_submit)
   local buf = vim.api.nvim_create_buf(false, true)
@@ -24,7 +24,7 @@ function M.open(opts, on_submit)
     col = math.floor((vim.o.columns - width) / 2),
     border = "rounded",
     title = " " .. opts.title .. " ",
-    footer = " <C-s> or :w send · q cancel ",
+    footer = (" <C-s> or :w %s · q cancel "):format(opts.verb or "send"),
     footer_pos = "right",
   })
   vim.wo[win][0].wrap = true

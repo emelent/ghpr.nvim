@@ -19,6 +19,7 @@ M.defaults = {
       edit = "e",
       delete = "d",
       show_thread = { "gt", "<CR>" },
+      note = "a", -- private, kept on this machine
       focus = { "<Tab>", ";" },
       edit_file = "o", -- open the real file in a tab, at this line
     },
@@ -41,6 +42,7 @@ M.defaults = {
       edit_file = "gf", -- the same, and also from the tree
       review = "v",
       pr_comment = "C",
+      notes = "A",
       browser = "O",
       refresh = "R",
       help = { "?", "g?" },

@@ -1,7 +1,9 @@
 # ghpr.nvim
 
 Review GitHub pull requests in Neovim: a file tree, the diff (inline or side by
-side) and review threads under the code. Colours come from your colorscheme.
+side) and review threads under the code. It looks like its sibling
+[evil-twin.nvim](https://github.com/emelent/evil-twin.nvim), in the colours of
+your colorscheme.
 
 > **Note:** this project is entirely AI-generated. Every line of code, and this
 > README, was written by [Claude Code](https://claude.com/claude-code) under
@@ -37,14 +39,23 @@ Press `?` in a review for every key. The main ones:
 | `]t` / `[t`, `]f` / `[f` | next / previous thread, file |
 | `c` | comment on the line or selection; on the first row, on the file |
 | `r` `x` `e` `d` | reply, resolve / reopen, edit, delete |
+| `a` / `A` | write or edit a private note on the line / list your notes |
 | `o` | open the real file at this line, in another tab |
 | `m` | mark the file or directory as viewed (synced with GitHub) |
 | `s` `F` `f` | side by side, whole file, hide the tree |
 | `v` | submit a review |
 | `<Tab>`, `q` | switch between tree and diff, close |
 
+In the tree, viewed files are green and partly viewed directories amber.
+`<CR>` on an "unchanged lines" row shows the whole file.
+
 In the comment window `:w` or `<C-s>` sends and `q` cancels. Comments are posted
 at once, not collected into a pending review.
+
+Notes are for yourself and are never sent to GitHub. They show under the line
+with a `⚑`, and the tree counts them per file. In the list, `<CR>` goes to the
+line, `e` edits and `d` removes. They are kept per pull request in
+`stdpath("data")/ghpr/notes.json`.
 
 ## Configure
 
@@ -70,6 +81,7 @@ opts = {
       edit = "e",
       delete = "d",
       show_thread = { "gt", "<CR>" },
+      note = "a",
       focus = { "<Tab>", ";" },
       edit_file = "o",
     },
@@ -91,6 +103,7 @@ opts = {
       edit_file = "gf",
       review = "v",
       pr_comment = "C",
+      notes = "A",
       browser = "O",
       refresh = "R",
       help = { "?", "g?" },
@@ -100,7 +113,9 @@ opts = {
 }
 ```
 
-To change a colour, set any `Ghpr*` highlight group (see `lua/ghpr/hl.lua`).
+The colours are blended from your colorscheme, which needs `termguicolors`;
+without it they link to standard groups. To change one, set any `Ghpr*` highlight
+group (see `lua/ghpr/hl.lua`).
 
 ## Develop
 

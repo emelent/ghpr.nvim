@@ -3,11 +3,14 @@ local config = require("ghpr.config")
 local diff = require("ghpr.diff")
 local gh = require("ghpr.gh")
 local input = require("ghpr.input")
+local notes = require("ghpr.notes")
 local syntax = require("ghpr.syntax")
 local threads = require("ghpr.threads")
 local tree = require("ghpr.tree")
 
 local api = vim.api
+local ns_cursor = api.nvim_create_namespace("ghpr_cursor")
+local ns_header = api.nvim_create_namespace("ghpr_header")
 local ns_line = api.nvim_create_namespace("ghpr_line")
 local ns_syntax = api.nvim_create_namespace("ghpr_syntax")
 local ns_thread = api.nvim_create_namespace("ghpr_thread")
@@ -52,6 +55,72 @@ local function win_opts(win, opts)
   end
 end
 
+local function escape(text)
+  return (text:gsub("%%", "%%%%"))
+end
+
+-- Colours a whole row. Not line_hl_group: that is drawn over word highlights.
+local function fill(buf, ns, row, group, priority)
+  api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
+    end_row = row, end_col = 0, hl_group = group, hl_eol = true, priority = priority, strict = false,
+  })
+end
+
+---------------------------------------------------------------------------
+-- The tab line is hidden in reviews, and the cursor in the tree, where the
+-- selected row is already marked.
+
+local tabline -- 'showtabline' from before it was hidden
+local function sync_tabline()
+  local inside = false
+  for _, s in pairs(M.by_key) do
+    inside = inside or api.nvim_get_current_tabpage() == s.tab
+  end
+  if inside and not tabline then
+    tabline = vim.o.showtabline
+    vim.o.showtabline = 0
+  elseif not inside and tabline then
+    vim.o.showtabline = tabline
+    tabline = nil
+  end
+end
+
+local guicursor -- the option from before the cursor was hidden
+local showing = false
+-- Only in normal mode, so it still shows while typing a command or search.
+local function hide_cursor(hide)
+  if hide and not guicursor then
+    guicursor = showing and "" or vim.o.guicursor
+    showing = false
+    vim.o.guicursor = (guicursor ~= "" and guicursor .. "," or "") .. "n:GhprHiddenCursor"
+  elseif not hide and guicursor then
+    local before = guicursor
+    guicursor = nil
+    if before ~= "" then
+      vim.o.guicursor = before
+      return
+    end
+    -- With an empty 'guicursor' the terminal is never told to show the cursor
+    -- again, so show a plain block first and empty the option once it is drawn.
+    showing = true
+    vim.o.guicursor = "a:block"
+    vim.defer_fn(function()
+      if showing then
+        showing = false
+        vim.o.guicursor = ""
+      end
+    end, 50)
+  end
+end
+
+local function sync_cursor()
+  local inside = false
+  for _, s in pairs(M.by_key) do
+    inside = inside or api.nvim_get_current_win() == s.tree_win
+  end
+  hide_cursor(inside and vim.o.termguicolors)
+end
+
 ---------------------------------------------------------------------------
 -- Opening and loading
 
@@ -76,6 +145,7 @@ function M.open(repo, number)
     contents = {},
     rows = {},
     placed = {},
+    my_notes = {},
     nodes = {},
     split = config.options.split,
     full = config.options.full,
@@ -109,9 +179,35 @@ function M.open(repo, number)
     callback = function()
       if api.nvim_get_current_tabpage() == s.tab and s.file then
         s:draw_threads()
+        s:draw_tree() -- names are cut to the width
       end
     end,
   })
+  api.nvim_create_autocmd("CursorMoved", {
+    group = s.group,
+    callback = function(ev)
+      if ev.buf == s.tree_buf then
+        s:mark_tree()
+      elseif ev.buf == s.main_buf or ev.buf == s.left_buf then
+        s:mark_row()
+      end
+    end,
+  })
+  api.nvim_create_autocmd("WinEnter", {
+    group = s.group,
+    callback = function()
+      sync_cursor()
+      s:mark_tree() -- the selected row is brighter while the tree has focus
+    end,
+  })
+  api.nvim_create_autocmd({ "WinLeave", "VimLeavePre" }, {
+    group = s.group,
+    callback = function()
+      hide_cursor(false)
+    end,
+  })
+  api.nvim_create_autocmd("TabEnter", { group = s.group, callback = sync_tabline })
+  sync_tabline()
 
   set_lines(s.main_buf, { "Loading " .. key .. "…" })
   s:load()
@@ -129,6 +225,8 @@ function Session:dispose()
     M.columns[buf] = nil
     pcall(api.nvim_buf_delete, buf, { force = true })
   end
+  sync_tabline()
+  sync_cursor()
 end
 
 function Session:quit()
@@ -171,6 +269,7 @@ function Session:load()
   end
 
   self.loading = true
+  self:load_notes()
   self:draw_tree()
   gh.view(self.repo, self.number, part("pr"))
   gh.files(self.repo, self.number, part("files"))
@@ -255,6 +354,8 @@ end
 ---------------------------------------------------------------------------
 -- Windows
 
+local STATUSCOLUMN = "%!v:lua.require'ghpr.session'.statuscolumn()"
+
 function Session:layout()
   if not valid_win(self.main_win) then
     -- The diff window was closed by hand: put it back next to what is left.
@@ -285,11 +386,17 @@ function Session:layout()
       foldcolumn = "0",
       statuscolumn = "",
       wrap = false,
-      cursorline = true,
+      cursorline = false,
+      cursorcolumn = false,
+      colorcolumn = "",
       list = false,
       spell = false,
       winfixwidth = true,
       winbar = "",
+      scrolloff = 3,
+      sidescrolloff = 0,
+      winhighlight = "Normal:GhprPanel,NormalNC:GhprPanel,EndOfBuffer:GhprPanel,WinSeparator:GhprBorder",
+      fillchars = "eob: ,vert:│",
     })
   elseif self.tree_hidden and valid_win(self.tree_win) then
     api.nvim_win_close(self.tree_win, true)
@@ -304,12 +411,22 @@ function Session:layout()
       foldcolumn = "0",
       foldenable = false,
       wrap = false,
-      cursorline = true,
+      cursorline = false,
+      cursorcolumn = false,
+      colorcolumn = "",
       list = false,
       spell = false,
+      winbar = "",
+      scrolloff = 3,
+      sidescrolloff = 0,
+      -- The gutter shows the start of headers, which is concealed in the text.
+      conceallevel = 2,
+      concealcursor = "nvic",
       scrollbind = self.split,
       cursorbind = self.split,
-      statuscolumn = "%!v:lua.require'ghpr.session'.statuscolumn()",
+      statuscolumn = STATUSCOLUMN,
+      winhighlight = "Normal:GhprNormal,NormalNC:GhprNormal,EndOfBuffer:GhprPanel,WinSeparator:GhprBorder,SignColumn:GhprNormal",
+      fillchars = "eob: ,vert: ",
     })
   end
 
@@ -354,6 +471,35 @@ function Session:goto_row(row)
       api.nvim_win_call(win, function()
         vim.cmd("normal! zz")
       end)
+    end
+  end
+  self:mark_row()
+end
+
+-- Marks the row of the cursor, and lights up the rail along its hunk.
+function Session:mark_row()
+  if not valid_win(self.main_win) then
+    return
+  end
+  local at = self:cursor_row()
+  local r = self.rows[at]
+  local l = r and (r.line or r.left or r.right)
+  local active = r and (r.hunk or l and l.hunk)
+  for _, buf in ipairs({ self.main_buf, self.left_buf }) do
+    api.nvim_buf_clear_namespace(buf, ns_cursor, 0, -1)
+    local col = M.columns[buf]
+    local group = col and r and col.cursor[at]
+    if group then
+      fill(buf, ns_cursor, at, group, 20)
+    end
+    if col and col.active ~= active then
+      col.active = active
+      for _, win in pairs({ self.main_win, self.left_win }) do
+        if valid_win(win) and api.nvim_win_get_buf(win) == buf then
+          -- Setting the option again queues a redraw of the column.
+          vim.wo[win][0].statuscolumn = STATUSCOLUMN
+        end
+      end
     end
   end
 end
@@ -461,7 +607,7 @@ function Session:render(opts)
   end
   self:draw_syntax()
   self:draw_threads()
-  self:draw_winbar()
+  self:draw_status()
 
   local row
   if opts.thread then
@@ -482,44 +628,87 @@ function Session:render(opts)
   self:goto_row(row or 1)
 end
 
-local marks = { add = "+", del = "-", context = " " }
+local kinds = {
+  context = { mark = " ", num = "GhprNum", rail = "GhprRail", cursor = "GhprContextCursor" },
+  add = { mark = "+", num = "GhprNumAdd", rail = "GhprRailAdd", line = "GhprAdd", cursor = "GhprAddCursor", word = "GhprAddWord" },
+  del = { mark = "-", num = "GhprNumDel", rail = "GhprRailDel", line = "GhprDelete", cursor = "GhprDeleteCursor", word = "GhprDeleteWord" },
+}
+
+-- Splits text so its first `width` cells go to the gutter. Returns the gutter's
+-- part, padded, and how many bytes of the text it covers.
+local function lead(text, width)
+  local part = vim.fn.strcharpart(text, 0, width)
+  while api.nvim_strwidth(part) > width do
+    part = vim.fn.strcharpart(part, 0, vim.fn.strchars(part) - 1)
+  end
+  return part .. (" "):rep(width - api.nvim_strwidth(part)), #part
+end
 
 function Session:draw_side(buf, side, width)
-  local lines, columns = {}, {}
-  local blank = (" "):rep(side and width + 3 or 2 * width + 4)
+  local gutter = side and width + 4 or 2 * width + 6
+  local space = (" "):rep(gutter - 1)
+  local lines, cells, cursor, fills = {}, {}, {}, {}
+  local conceal = {}
+  -- With and without the cursor in the hunk.
+  local function cell(rail, rest, hunk)
+    return { off = ("%%#%s#▌%s"):format(rail, rest), on = ("%%#%sActive#▌%s"):format(rail, rest), hunk = hunk }
+  end
+
   for i, r in ipairs(self.rows) do
     local l = diff.row_line(r, side)
     if l then
-      lines[i] = l.text:gsub("\r$", "")
-      local hl = l.kind == "add" and "GhprNumAdd" or l.kind == "del" and "GhprNumDel" or "GhprNum"
-      local nums
+      local k = kinds[l.kind]
+      local num
       if side then
-        nums = ("%" .. width .. "s"):format(side == "left" and l.old or l.new)
+        num = ("%" .. width .. "s %s "):format(side == "left" and l.old or l.new, k.mark)
       else
-        nums = ("%" .. width .. "s %" .. width .. "s"):format(l.old or "", l.new or "")
+        num = ("%" .. width .. "s %" .. width .. "s %s  "):format(l.old or "", l.new or "", k.mark)
       end
-      columns[i] = ("%%#%s#%s %s "):format(hl, nums, marks[l.kind])
+      lines[i] = l.text:gsub("\r$", "")
+      cells[i] = cell(k.rail, ("%%#%s#%s"):format(k.num, num), l.hunk)
+      fills[i], cursor[i] = k.line, k.cursor
+    elseif r.kind == "line" then
+      local other = r.left or r.right
+      lines[i] = ""
+      cells[i] = cell("GhprRail", "%#GhprNum#" .. space, other.hunk)
+      fills[i], cursor[i] = "GhprFiller", "GhprFiller"
     else
-      lines[i] = r.kind == "line" and "" or r.text
-      columns[i] = blank
+      -- Side by side, the text of these is only in the left window.
+      local text = side == "right" and "" or r.text:gsub("%c", " ")
+      local part, bytes = lead(text, gutter - 1)
+      lines[i], conceal[i] = text, bytes
+      if r.kind == "file" then
+        local cut = math.min(r.name, #part)
+        local hl = self:header_group()
+        cells[i] = { off = ("%%#%s# %s%%#GhprHeaderMuted#%s"):format(hl, escape(part:sub(1, cut)), escape(part:sub(cut + 1))) }
+        fills[i] = "GhprHeader"
+      else
+        cells[i] = cell("GhprRail", "%#GhprHunk#" .. escape(part), r.hunk)
+        fills[i], cursor[i] = "GhprHunk", "GhprHunkCursor"
+      end
     end
   end
   set_lines(buf, lines)
-  M.columns[buf] = { lines = columns, blank = blank }
+  M.columns[buf] = { cells = cells, cursor = cursor, width = gutter, blank = "%#GhprRail#▌%#GhprNum#" .. space }
 
   api.nvim_buf_clear_namespace(buf, ns_line, 0, -1)
+  api.nvim_buf_clear_namespace(buf, ns_cursor, 0, -1)
   for i, r in ipairs(self.rows) do
-    local l = diff.row_line(r, side)
-    local hl
-    if l then
-      hl = l.kind == "add" and "GhprAdd" or l.kind == "del" and "GhprDelete" or nil
-    else
-      hl = ({ file = "GhprTitle", hunk = "GhprHunk", info = "GhprMuted", line = "GhprFiller" })[r.kind]
+    if fills[i] then
+      fill(buf, ns_line, i, fills[i], 10)
     end
-    if hl then
-      api.nvim_buf_set_extmark(buf, ns_line, i - 1, 0, { line_hl_group = hl, priority = 10 })
+    if (conceal[i] or 0) > 0 then
+      api.nvim_buf_set_extmark(buf, ns_line, i - 1, 0, { end_col = conceal[i], conceal = "" })
+    end
+    local l = diff.row_line(r, side)
+    for _, w in ipairs(l and l.words or {}) do
+      api.nvim_buf_set_extmark(buf, ns_line, i - 1, w[1], { end_col = w[2], hl_group = kinds[l.kind].word, priority = 200 })
     end
   end
+end
+
+function Session:header_group()
+  return self.viewed[self:current().path] and "GhprHeaderViewed" or "GhprHeader"
 end
 
 function M.statuscolumn()
@@ -527,7 +716,11 @@ function M.statuscolumn()
   if not col then
     return ""
   end
-  return vim.v.virtnum == 0 and col.lines[vim.v.lnum] or col.blank
+  local c = col.cells[vim.v.lnum]
+  if not c or vim.v.virtnum ~= 0 then
+    return col.blank
+  end
+  return c.hunk and c.hunk == col.active and c.on or c.off
 end
 
 function Session:draw_syntax()
@@ -570,6 +763,15 @@ function Session:draw_threads()
     end
   end
 
+  local noted = {}
+  for _, n in ipairs(self.my_notes) do
+    if n.path == f.path then
+      local row, remark = self:note_row(n)
+      noted[row] = noted[row] or {}
+      table.insert(noted[row], { note = n, remark = remark })
+    end
+  end
+
   for _, buf in ipairs({ self.main_buf, self.left_buf }) do
     api.nvim_buf_clear_namespace(buf, ns_thread, 0, -1)
   end
@@ -579,20 +781,30 @@ function Session:draw_threads()
   local function put(buf, row, lines)
     api.nvim_buf_set_extmark(buf, ns_thread, row - 1, 0, { virt_lines = lines })
   end
-  for row, list in pairs(self.placed) do
+  for row in pairs(vim.tbl_extend("keep", {}, self.placed, noted)) do
     -- Side by side, the other window gets as many empty lines to stay level.
     local on = { [self.main_buf] = {}, [self.left_buf] = {} }
-    for _, t in ipairs(list) do
-      local left = self.split and t.side == "LEFT" and row > 1
+    local function add(side, draw)
+      local left = self.split and side == "LEFT" and row > 1
       local win = left and valid_win(self.left_win) and self.left_win or self.main_win
       local col = M.columns[api.nvim_win_get_buf(win)]
-      local width = api.nvim_win_get_width(win) - (col and #col.blank or 0) - 2
+      local width = api.nvim_win_get_width(win) - (col and col.width or 0) - 2
       local mine = on[left and self.left_buf or self.main_buf]
       local other = on[left and self.main_buf or self.left_buf]
-      for _, line in ipairs(threads.virt_lines(t, width, config.options.thread_lines)) do
+      for _, line in ipairs(draw(width)) do
         mine[#mine + 1] = line
         other[#other + 1] = { { "" } }
       end
+    end
+    for _, n in ipairs(noted[row] or {}) do
+      add(n.note.side, function(width)
+        return notes.virt_lines(n.note, width, n.remark)
+      end)
+    end
+    for _, t in ipairs(self.placed[row] or {}) do
+      add(t.side, function(width)
+        return threads.virt_lines(t, width, config.options.thread_lines)
+      end)
     end
     put(self.main_buf, row, on[self.main_buf])
     if self.split then
@@ -601,20 +813,43 @@ function Session:draw_threads()
   end
 end
 
-local function escape(text)
-  return (text:gsub("%%", "%%%%"))
-end
-
-function Session:draw_winbar()
+-- What changes with the viewed marks: the file's header row and the status lines.
+function Session:draw_status()
   local f = self:current()
-  local bar = ("%%#GhprTitle# %s %%#GhprAdded#+%d %%#GhprRemoved#-%d"):format(escape(f.path), f.additions, f.deletions)
+  local seen = 0
+  for _, file in ipairs(self.files) do
+    seen = seen + (self.viewed[file.path] and 1 or 0)
+  end
+  if valid_win(self.tree_win) then
+    vim.wo[self.tree_win][0].statusline = (" %s  %d/%d viewed"):format(escape(self.pr and self.pr.headRefName or ""), seen, #self.files)
+  end
+  if not f or not self.rows[1] then
+    return
+  end
+  local help = config.options.keys.common.help
+  help = type(help) == "table" and help[1] or help
+  for _, win in pairs({ self.main_win, self.left_win }) do
+    if valid_win(win) then
+      vim.wo[win][0].statusline = " " .. escape((f.path:gsub("%c", "?"))) .. (help and "%=" .. escape(help) .. " help " or "")
+    end
+  end
+
+  local hl, name = self:header_group(), self.rows[1].name
+  for _, buf in ipairs({ self.main_buf, self.split and self.left_buf or nil }) do
+    api.nvim_buf_clear_namespace(buf, ns_header, 0, -1)
+    local text = api.nvim_buf_get_lines(buf, 0, 1, false)[1]
+    if text ~= "" then
+      api.nvim_buf_set_extmark(buf, ns_header, 0, 0, { end_col = name, hl_group = hl, priority = 90 })
+      api.nvim_buf_set_extmark(buf, ns_header, 0, name, { end_col = #text, hl_group = "GhprHeaderMuted", priority = 90 })
+    end
+    local cell = M.columns[buf].cells[1]
+    cell.off = cell.off:gsub("^%%#%w+#", "%%#" .. hl .. "#")
+  end
+  local stats = { { "+" .. f.additions, "GhprAdded" }, { " " }, { "-" .. f.deletions, "GhprRemoved" }, { " " } }
   if self.viewed[f.path] then
-    bar = bar .. " %#GhprViewed#✓ viewed"
+    table.insert(stats, 1, { "✓ viewed  ", "GhprViewed" })
   end
-  vim.wo[self.main_win][0].winbar = bar
-  if self.split and valid_win(self.left_win) then
-    vim.wo[self.left_win][0].winbar = ("%%#GhprMuted# %s (base)"):format(escape(f.old_path))
-  end
+  api.nvim_buf_set_extmark(self.main_buf, ns_header, 0, 0, { virt_text = stats, virt_text_pos = "right_align", hl_mode = "combine" })
 end
 
 ---------------------------------------------------------------------------
@@ -652,10 +887,6 @@ function Session:header()
       changes[#changes + 1] = who
     end
   end
-  local seen = 0
-  for _, f in ipairs(self.files) do
-    seen = seen + (self.viewed[f.path] and 1 or 0)
-  end
   local present = {}
   for _, f in ipairs(self.files) do
     present[f.path] = true
@@ -682,7 +913,7 @@ function Session:header()
   if #changes > 0 then
     out[#out + 1] = { { "✗ " .. table.concat(changes, ", "), "GhprChanges" } }
   end
-  local progress = ("%d/%d viewed · %d open thread%s"):format(seen, #self.files, open, open == 1 and "" or "s")
+  local progress = ("%d open thread%s"):format(open, open == 1 and "" or "s")
   out[#out + 1] = { { self.loading and "refreshing…" or progress, "GhprMuted" } }
   if gone > 0 then
     out[#out + 1] = { { ("+%d on files no longer changed"):format(gone), "GhprMuted" } }
@@ -691,11 +922,45 @@ function Session:header()
   return out
 end
 
+-- Marks the row of the cursor in the tree.
+function Session:mark_tree()
+  if self.closed then
+    return
+  end
+  api.nvim_buf_clear_namespace(self.tree_buf, ns_cursor, 0, -1)
+  if valid_win(self.tree_win) then
+    local row = api.nvim_win_get_cursor(self.tree_win)[1]
+    fill(self.tree_buf, ns_cursor, row, self:in_tree() and "GhprSelected" or "GhprSelectedInactive", 20)
+  end
+end
+
+-- Cuts a name to a display width.
+local function cut(name, room)
+  name = name:gsub("%c", "?")
+  if api.nvim_strwidth(name) <= room or room <= 1 then
+    return name
+  end
+  local n = vim.fn.strchars(name)
+  while api.nvim_strwidth(name) > room - 1 and n > 1 do
+    n = n - 1
+    name = vim.fn.strcharpart(name, 0, n)
+  end
+  return name .. "…"
+end
+
+local letters = { added = "A", deleted = "D", renamed = "R", modified = "M" }
+
 function Session:draw_tree(focus_path)
   if self.closed then
     return
   end
+  local width = valid_win(self.tree_win) and api.nvim_win_get_width(self.tree_win) or config.options.tree_width
   local out = self:header()
+  for _, chunks in ipairs(out) do
+    if chunks[1] then
+      table.insert(chunks, 1, { " " })
+    end
+  end
   self.nodes = {}
   local counts = {}
   for _, t in ipairs(self.threads) do
@@ -703,39 +968,56 @@ function Session:draw_tree(focus_path)
       counts[t.path] = (counts[t.path] or 0) + 1
     end
   end
+  local noted = {}
+  for _, n in ipairs(self.my_notes) do
+    noted[n.path] = (noted[n.path] or 0) + 1
+  end
 
   local current = self:current()
   local current_row
   for _, item in ipairs(self.root_node and tree.flatten(self.root_node, self.collapsed) or {}) do
     local node = item.node
-    local pad = ("  "):rep(item.depth)
-    local line
+    local pad = " " .. ("  "):rep(item.depth)
+    local line, tail = nil, {}
+    -- As in evil-twin, colour alone shows what is done.
     if node.dir then
       local folded = self.collapsed[node.path]
-      line = { { pad .. (folded and "▸ " or "▾ "), "GhprMuted" }, { node.name .. "/", "GhprDir" } }
+      local inside = tree.files_in(node)
+      local seen = #vim.tbl_filter(function(i)
+        return self.viewed[self.files[i].path]
+      end, inside)
       if folded then
-        local inside = tree.files_in(node)
-        local seen = #vim.tbl_filter(function(i)
-          return self.viewed[self.files[i].path]
-        end, inside)
-        line[#line + 1] = { (" %d/%d"):format(seen, #inside), "GhprMuted" }
+        tail[1] = { (" %d/%d"):format(seen, #inside), "GhprMuted" }
       end
+      local hl = seen == #inside and "GhprViewed" or seen > 0 and "GhprPartial" or "GhprDir"
+      line = { { pad .. (folded and "▶ " or "▼ ") }, { node.name, hl } }
     else
       local f = self.files[node.index]
       local seen = self.viewed[f.path]
       line = {
-        { pad .. (seen and "✓ " or "  "), "GhprApproved" },
+        { pad },
+        { letters[f.status] .. " ", seen and "GhprViewed" or "GhprRemoved" },
         { node.name, seen and "GhprViewed" or "GhprFile" },
-        { (" +%d"):format(f.additions), "GhprAdded" },
-        { (" -%d"):format(f.deletions), "GhprRemoved" },
       }
+      tail = { { (" +%d"):format(f.additions), "GhprAdded" }, { (" -%d"):format(f.deletions), "GhprRemoved" } }
       if counts[f.path] then
-        line[#line + 1] = { (" ●%d"):format(counts[f.path]), "GhprThreadOpen" }
+        tail[#tail + 1] = { (" ●%d"):format(counts[f.path]), "GhprThreadOpen" }
+      end
+      if noted[f.path] then
+        tail[#tail + 1] = { (" ⚑%d"):format(noted[f.path]), "GhprNote" }
       end
       if f == current then
         current_row = #out + 1
       end
     end
+    local room = width
+    for _, chunks in ipairs({ line, tail }) do
+      for _, c in ipairs(chunks) do
+        room = room - (c == line[#line] and 0 or api.nvim_strwidth(c[1]))
+      end
+    end
+    line[#line][1] = cut(node.name, room)
+    vim.list_extend(line, tail)
     out[#out + 1] = line
     self.nodes[#out] = node
   end
@@ -751,13 +1033,16 @@ function Session:draw_tree(focus_path)
   for i, chunks in ipairs(out) do
     local col = 0
     for _, c in ipairs(chunks) do
-      api.nvim_buf_set_extmark(self.tree_buf, ns_tree, i - 1, col, { end_col = col + #c[1], hl_group = c[2] })
+      if c[2] then
+        api.nvim_buf_set_extmark(self.tree_buf, ns_tree, i - 1, col, { end_col = col + #c[1], hl_group = c[2] })
+      end
       col = col + #c[1]
     end
   end
   if current_row then
-    api.nvim_buf_set_extmark(self.tree_buf, ns_tree, current_row - 1, 0, { line_hl_group = "GhprCurrent", priority = 5 })
+    fill(self.tree_buf, ns_tree, current_row, "GhprCurrent", 5)
   end
+  self:draw_status()
 
   if not valid_win(self.tree_win) then
     return
@@ -770,6 +1055,7 @@ function Session:draw_tree(focus_path)
   if row then
     api.nvim_win_set_cursor(self.tree_win, { row, 0 })
   end
+  self:mark_tree()
 end
 
 -- The row of a path, or of the folded directory it is hidden in.
@@ -984,7 +1270,7 @@ function Session:toggle_viewed()
       end
     end)
   end
-  self:draw_winbar()
+  self:draw_status()
   self:draw_tree(node.path)
   if want and valid_win(self.tree_win) then
     api.nvim_set_current_win(self.tree_win)
@@ -999,7 +1285,7 @@ function Session:toggle_viewed()
       self.viewed[path] = not want or nil
     end
     if self:current() then
-      self:draw_winbar()
+      self:draw_status()
     end
     self:draw_tree()
   end)
@@ -1155,8 +1441,143 @@ function Session:show_thread()
   local list = self.placed[self:cursor_row()]
   if list then
     threads.float(list)
+  elseif (self.rows[self:cursor_row()] or {}).kind == "gap" then
+    self:toggle_full()
   end
 end
+
+---------------------------------------------------------------------------
+-- Private notes
+
+function Session:load_notes()
+  local list, err = notes.load(self.key)
+  if not list then
+    return fail("Could not read your notes", err)
+  end
+  self.my_notes = list
+end
+
+-- The row a note belongs on, and a remark when that is not quite its place.
+function Session:note_row(note)
+  if not note.line then
+    return 1
+  end
+  local row = diff.find_row(self.rows, note.side, note.line)
+  if not row then
+    return 1, ("on line %d, which is not shown here"):format(note.line)
+  end
+  local r = self.rows[row]
+  local l = r.line or (note.side == "LEFT" and r.left or r.right)
+  return row, l.text ~= note.code and "this line has changed since" or nil
+end
+
+-- Stores a note (an empty one is removed) and shows the result.
+function Session:put_note(note)
+  local list, err = notes.put(self.key, note)
+  if not list then
+    fail("Could not save your notes", err)
+    return false
+  end
+  self.my_notes = list
+  if not self.closed then
+    if self:current() then
+      self:draw_threads()
+    end
+    self:draw_tree()
+  end
+  return true
+end
+
+function Session:write_note(note)
+  local title = (note.body and "Edit note on %s (empty removes it)" or "Note on %s"):format(notes.where(note))
+  input.open({ title = title, text = note.body, allow_empty = note.body ~= nil, verb = "save" }, function(body, reopen)
+    if not self:put_note(vim.tbl_extend("force", note, { body = body })) then
+      reopen()
+    end
+  end)
+end
+
+-- Writes a note on the line under the cursor, or edits the one that is there.
+function Session:note()
+  local f = self:current()
+  if not f or self:in_tree() then
+    return
+  end
+  local r = self.rows[self:cursor_row()]
+  local l = diff.row_line(r, self:side()) or r.right or r.left
+  local note = { path = f.path }
+  if l then
+    -- Unchanged lines count as the new side from either window.
+    note.side, note.line = diff.anchor(l)
+    note.kind, note.code = l.kind, l.text
+  elseif r.kind ~= "file" then
+    return notify("No code on this line to put a note on", vim.log.levels.WARN)
+  end
+  for _, n in ipairs(self.my_notes) do
+    if notes.same(n, note) then
+      note.body = n.body
+    end
+  end
+  self:write_note(note)
+end
+
+-- In the order of the tree; notes on files that are gone come last.
+function Session:sorted_notes()
+  local rank = {}
+  for i, index in ipairs(self.order) do
+    rank[self.files[index].path] = i
+  end
+  local list = vim.list_slice(self.my_notes)
+  table.sort(list, function(a, b)
+    if a.path ~= b.path then
+      local x, y = rank[a.path] or math.huge, rank[b.path] or math.huge
+      if x ~= y then
+        return x < y
+      end
+      return a.path < b.path
+    end
+    if a.line ~= b.line then
+      return (a.line or 0) < (b.line or 0)
+    end
+    return (a.side or "") < (b.side or "")
+  end)
+  return list
+end
+
+function Session:goto_note(note)
+  for _, index in ipairs(self.order) do
+    if self.files[index].path == note.path then
+      self:show_file(index, { pos = note.line and { side = note.side, num = note.line } })
+      self:goto_row((self:note_row(note)))
+      local left = self.split and note.side == "LEFT" and valid_win(self.left_win)
+      return api.nvim_set_current_win(left and self.left_win or self.main_win)
+    end
+  end
+  notify(note.path .. " is not in the diff", vim.log.levels.WARN)
+end
+
+function Session:list_notes()
+  if #self.my_notes == 0 then
+    local key = config.options.keys.diff.note
+    key = type(key) == "table" and key[1] or key
+    return notify("No notes yet" .. (key and (", press %s on a line to write one"):format(key) or ""))
+  end
+  notes.list(self:sorted_notes(), "Your notes on " .. self.key, {
+    open = function(note)
+      self:goto_note(note)
+    end,
+    edit = function(note)
+      self:write_note(note)
+    end,
+    remove = function(note)
+      self:put_note(vim.tbl_extend("force", note, { body = "" }))
+      return self:sorted_notes()
+    end,
+  })
+end
+
+---------------------------------------------------------------------------
+-- Reviews
 
 function Session:review()
   if not self.pr then
@@ -1223,7 +1644,9 @@ local labels = {
   resolve = "Resolve / reopen the thread",
   edit = "Edit your comment",
   delete = "Delete your comment",
-  show_thread = "Show the whole thread",
+  show_thread = "Show the whole thread, or the unchanged lines",
+  note = "Write or edit your private note on the line",
+  notes = "List your notes",
   focus = "Switch between tree and diff",
   open = "Open the file / fold the directory",
   collapse = "Fold the directory",
@@ -1246,21 +1669,42 @@ local labels = {
 }
 
 function Session:help()
-  local lines = {}
-  for _, group in ipairs({ "diff", "tree", "common" }) do
-    vim.list_extend(lines, { "# " .. (group == "common" and "Everywhere" or "In the " .. group), "" })
-    local names = vim.tbl_keys(config.options.keys[group])
+  local lines, width = {}, 20
+  for _, group in ipairs({ { "common", "Everywhere" }, { "diff", "Diff" }, { "tree", "Tree" } }) do
+    lines[#lines + 1] = group[2]
+    local names = vim.tbl_keys(config.options.keys[group[1]])
     table.sort(names)
     for _, name in ipairs(names) do
-      local keys = config.options.keys[group][name]
+      local keys = config.options.keys[group[1]][name]
       if keys then
         keys = type(keys) == "table" and table.concat(keys, " ") or keys
-        lines[#lines + 1] = ("  %-22s %s"):format(keys, labels[name] or name)
+        lines[#lines + 1] = ("  %-14s %s"):format(keys, labels[name] or name)
+        width = math.max(width, api.nvim_strwidth(lines[#lines]) + 2)
       end
     end
     lines[#lines + 1] = ""
   end
-  vim.lsp.util.open_floating_preview(lines, "", { border = "rounded", focus_id = "ghpr_help", max_height = vim.o.lines - 4 })
+  lines[#lines + 1] = "Normal Vim motions, search and yank work as usual."
+  width = math.min(math.max(width, #lines[#lines] + 2), vim.o.columns - 6)
+
+  local buf = api.nvim_create_buf(false, true)
+  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].modifiable = false
+  local height = math.max(1, math.min(#lines, vim.o.lines - 6))
+  api.nvim_open_win(buf, true, {
+    relative = "editor",
+    style = "minimal",
+    border = "rounded",
+    title = " ghpr ",
+    width = width,
+    height = height,
+    row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
+    col = math.floor((vim.o.columns - width) / 2),
+  })
+  for _, key in ipairs({ "q", "<Esc>", "?" }) do
+    vim.keymap.set("n", key, "<Cmd>close<CR>", { buffer = buf, nowait = true })
+  end
 end
 
 function Session:open()
@@ -1324,6 +1768,7 @@ function Session:map_keys()
     split = { "toggle_split" },
     full = { "toggle_full" },
     refresh = { "load" },
+    notes = { "list_notes" },
   }
   local function map(bufs, group)
     for name, keys in pairs(config.options.keys[group]) do

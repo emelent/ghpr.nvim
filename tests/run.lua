@@ -44,15 +44,38 @@ test("expand rebuilds both versions of the file", function()
   check(table.concat(new, "\n") .. "\n", after)
 end)
 
+test("words", function()
+  local rows = diff.rows(diff.parse(sample)[1], {})
+  check({ rows[4].line.words, rows[5].line.words, rows[6].line.words }, { { { 10, 11 } }, { { 10, 11 } } })
+  check(rows[8], { kind = "gap", text = "▸ 6 unchanged lines" })
+  check(diff.words("abc", "xyz"), nil, "nothing in common")
+  check(diff.words("", "text"), nil, "a blank line that got text")
+  check(diff.words("text", ""), nil, "a line that was blanked")
+end)
+
+test("highlights", function()
+  local hl = require("ghpr.hl")
+  local function get(name) return vim.api.nvim_get_hl(0, { name = name }) end
+  vim.o.termguicolors = true
+  vim.api.nvim_set_hl(0, "GhprNote", { fg = 0x123456 })
+  vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
+  hl.setup()
+  local panel = get("GhprPanel").bg
+  vim.api.nvim_set_hl(0, "Normal", { fg = 0x000000, bg = 0xffffff })
+  hl.setup()
+  check(get("GhprPanel").bg ~= panel, true, "follows the colorscheme")
+  check(get("GhprNote").fg, 0x123456, "the user's own colour stays")
+end)
+
 test("comment targets", function()
   local f = diff.parse(sample)[1]
   local rows = diff.rows(f, {})
-  -- 1 file, 2 hunk, 3 a, 4 -b, 5 +b, 6 +c, 7 return, 8 hunk, 9 x, 10 -dashes
+  -- 1 file, 2 hunk, 3 a, 4 -b, 5 +b, 6 +c, 7 return, 8 gap, 9 hunk, 10 x, 11 -dashes
   check(diff.comment_target(rows, 1, 1), { file = true })
   check(diff.comment_target(rows, 4, 4), { side = "LEFT", line = 2 })
   check(diff.comment_target(rows, 4, 6), { side = "RIGHT", line = 3, start_side = "LEFT", start_line = 2 })
   check(diff.comment_target(rows, 2, 3), { side = "RIGHT", line = 1 })
-  check((diff.comment_target(rows, 3, 9)), nil)
+  check((diff.comment_target(rows, 3, 10)), nil)
   check((diff.comment_target(rows, 2, 2)), nil)
   local split = diff.rows(f, { split = true })
   check(diff.comment_target(split, 3, 3, "left"), { side = "LEFT", line = 1 })
@@ -139,6 +162,13 @@ test("review session", function()
   check(#vim.api.nvim_buf_get_extmarks(s.main_buf, ns.ghpr_syntax, 0, -1, {}) > 5, true, "syntax colours")
   vim.cmd.redraw()
 
+  check(vim.o.showtabline, 0, "no tab line")
+  check(require("ghpr.session").columns[s.main_buf].active, 1, "the hunk's rail is lit")
+  s:goto_row(8)
+  press("<CR>")
+  check(s.full, true, "<CR> on the unchanged lines shows them")
+  press("F")
+
   goto_line("RIGHT", 2)
   press("Vjc")
   vim.api.nvim_buf_set_lines(0, 0, -1, false, { "looks", "odd" })
@@ -218,6 +248,8 @@ test("review session", function()
   press("m")
   check(calls[#calls], { "set_viewed", "PR", { "src/app/main.lua" }, false })
   press("?")
+  check(vim.api.nvim_win_get_config(0).relative, "editor", "help")
+  press("q")
   press("R")
   press("f")
   check(s.tree_hidden, true)
@@ -225,6 +257,98 @@ test("review session", function()
   vim.api.nvim_set_current_win(s.main_win)
   press("q")
   check({ s.closed, #vim.api.nvim_list_tabpages() }, { true, 1 })
+  check(vim.o.showtabline, 1)
+  check(vim.o.guicursor:find("Ghpr"), nil, "cursor restored")
+end)
+
+test("notes", function()
+  fake()
+  local notes = require("ghpr.notes")
+  local file = vim.fn.tempname() .. "/ghpr/notes.json"
+  notes.file = function() return file end
+  local said = {}
+  vim.notify = function(msg) said[#said + 1] = msg end
+  local path, sent = "src/app/main.lua", #calls
+  local s = require("ghpr").open("o/r", 1)
+  local function goto_line(side, num) vim.api.nvim_set_current_win(s.main_win); s:goto_row(diff.find_row(s.rows, side, num)) end
+  local function write(...)
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { ... })
+    press("<C-s>")
+    vim.wait(20)
+  end
+  local function shown(buf)
+    local out = {}
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, vim.api.nvim_get_namespaces().ghpr_thread, 0, -1, { details = true })) do
+      for _, line in ipairs(m[4].virt_lines) do
+        if line[1][2] == "GhprNote" then out[#out + 1] = { m[2] + 1, line[1][1] .. line[2][1] } end
+      end
+    end
+    return out
+  end
+  local function tree_text() return table.concat(vim.api.nvim_buf_get_lines(s.tree_buf, 0, -1, false), "\n") end
+
+  press("A")
+  check(said[#said], "No notes yet, press a on a line to write one")
+  goto_line("RIGHT", 3)
+  press("a")
+  write("check this", "twice")
+  goto_line("LEFT", 2)
+  press("a")
+  write("why removed?")
+  s:goto_row(1)
+  press("a")
+  write("whole file")
+  check(notes.load("O/R#1"), s.my_notes, "stored, whatever the case of the name")
+  check(#s.my_notes, 3)
+  check(#calls, sent, "nothing goes to GitHub")
+  check(shown(s.main_buf), { { 1, "⚑ whole file" }, { 4, "⚑ why removed?" }, { 6, "⚑ check this" }, { 6, "  twice" } })
+  check(tree_text():find("main.lua +2 -2 ●2 ⚑3", 1, true) ~= nil, true, "counted in the tree")
+
+  press("s")
+  check(shown(s.left_buf), { { 4, "⚑ why removed?" } }, "side by side, on its own side")
+  press("s")
+
+  goto_line("RIGHT", 3)
+  press("a")
+  check(vim.api.nvim_buf_get_lines(0, 0, -1, false), { "check this", "twice" }, "a again edits")
+  write("edited")
+  check(#s.my_notes, 3)
+
+  -- Another Neovim adds one, and one is on a line that is not in the hunks.
+  notes.put("o/r#1", { path = "café.txt", side = "RIGHT", line = 1, kind = "add", code = "hi", body = "other" })
+  notes.put("o/r#1", { path = path, side = "RIGHT", line = 7, kind = "context", code = "6", body = "far" })
+  press("R")
+  check(vim.tbl_map(function(n) return n.body end, s:sorted_notes()), { "whole file", "why removed?", "edited", "far", "other" })
+  press("A")
+  press("4j")
+  press("<CR>")
+  check({ s:current().path, s.rows[s:cursor_row()].line.new }, { "café.txt", 1 }, "jumps across files")
+  press("Ajj<CR>")
+  check({ s:current().path, s.rows[s:cursor_row()].line.new }, { path, 3 })
+  press("Ajjj<CR>")
+  check(s:cursor_row(), 1, "a note out of view sits on the file row")
+  press("F")
+  check(select(2, s:note_row(s:sorted_notes()[4])), nil, "in place in the whole file")
+  press("F")
+
+  press("Ajd")
+  check(#s.my_notes, 4)
+  check(vim.api.nvim_get_current_line(), path .. ":3", "the list stays open on the next one")
+  press("q")
+  goto_line("RIGHT", 3)
+  press("a")
+  write("")
+  check(#s.my_notes, 3, "emptying removes")
+
+  vim.fn.writefile({ "{broken" }, file)
+  goto_line("RIGHT", 3)
+  press("a")
+  write("keep me")
+  check(said[#said]:find("Could not save your notes", 1, true), 1)
+  check(vim.api.nvim_buf_get_lines(0, 0, -1, false), { "keep me" }, "the text comes back")
+  check(vim.fn.readfile(file), { "{broken" }, "an unreadable file is left alone")
+  vim.cmd("stopinsert | close!")
+  s:quit()
 end)
 
 local failed = 0
