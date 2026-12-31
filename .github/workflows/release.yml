@@ -1,0 +1,59 @@
+name: Release
+
+# On every push to main: run the tests, work out the next semver tag from the
+# commit messages (Conventional Commits), tag and publish a GitHub release.
+# There is nothing to build: plugin managers install from the tag.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history and tags for the version calculation
+
+      - name: Determine next version
+        id: version
+        run: |
+          set -euo pipefail
+          next=$(.github/scripts/next-version.sh)
+          bump=$(.github/scripts/next-version.sh --bump)
+          echo "tag=$next" >> "$GITHUB_OUTPUT"
+          if [ -z "$next" ]; then
+            echo "No release-worthy commits since the last tag; skipping." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Releasing **$next** ($bump bump)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Tag
+        if: steps.version.outputs.tag != ''
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "$TAG"
+
+      - name: Create GitHub release
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: gh release create "$TAG" --title "$TAG" --generate-notes --verify-tag

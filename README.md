@@ -1,0 +1,109 @@
+# ghpr.nvim
+
+Review GitHub pull requests in Neovim: a file tree, the diff (inline or side by
+side) and review threads under the code. Colours come from your colorscheme.
+
+> **Note:** this project is entirely AI-generated. Every line of code, and this
+> README, was written by [Claude Code](https://claude.com/claude-code) under
+> human direction. Review it accordingly before relying on it.
+
+## Install
+
+Needs the [GitHub CLI](https://cli.github.com), signed in (`gh auth login`), and
+a recent Neovim (tested on 0.13). With lazy.nvim:
+
+```lua
+{ "emelent/ghpr.nvim", cmd = "Ghpr", opts = {} }
+```
+
+## Use
+
+```
+:Ghpr                 pick from this repository's open pull requests
+:Ghpr merged          or closed, all
+:Ghpr 42              or owner/repo#42, or a pull request URL
+```
+
+Press `?` in a review for every key. The main ones:
+
+| Key | Action |
+| --- | --- |
+| `J` / `K` | next / previous change |
+| `]t` / `[t`, `]f` / `[f` | next / previous thread, file |
+| `c` | comment on the line or selection; on the first row, on the file |
+| `r` `x` `e` `d` | reply, resolve / reopen, edit, delete |
+| `o` | open the real file at this line, in another tab |
+| `m` | mark the file or directory as viewed (synced with GitHub) |
+| `s` `F` `f` | side by side, whole file, hide the tree |
+| `v` | submit a review |
+| `<Tab>`, `q` | switch between tree and diff, close |
+
+In the comment window `:w` or `<C-s>` sends and `q` cancels. Comments are posted
+at once, not collected into a pending review. `o` opens your working copy, so
+lines only match when the branch is checked out.
+
+## Configure
+
+Everything is optional; these are the defaults. A key is a string, a list, or
+`false` to leave it unmapped.
+
+```lua
+opts = {
+  split = false,      -- start side by side
+  full = false,       -- start with whole files instead of only the hunks
+  tree_width = 38,
+  thread_lines = 14,  -- cut longer threads off in the diff; `gt` shows all of it
+  list_limit = 100,   -- pull requests to list
+  keys = {
+    diff = {
+      next_change = { "J", "]c" },
+      prev_change = { "K", "[c" },
+      next_thread = "]t",
+      prev_thread = "[t",
+      comment = "c",
+      reply = "r",
+      resolve = "x",
+      edit = "e",
+      delete = "d",
+      show_thread = { "gt", "<CR>" },
+      focus = { "<Tab>", ";" },
+      edit_file = "o",
+    },
+    tree = {
+      open = { "<CR>", "l", "o", "<2-LeftMouse>" },
+      collapse = "h",
+      collapse_all = "H",
+      expand_all = "L",
+      focus = { "<Tab>", ";" },
+    },
+    common = { -- in both
+      next_file = "]f",
+      prev_file = "[f",
+      pick_file = "<C-p>",
+      viewed = "m",
+      split = "s",
+      full = "F",
+      toggle_tree = "f",
+      edit_file = "gf",
+      review = "v",
+      pr_comment = "C",
+      browser = "O",
+      refresh = "R",
+      help = { "?", "g?" },
+      quit = "q",
+    },
+  },
+}
+```
+
+To change a colour, set any `Ghpr*` highlight group (see `lua/ghpr/hl.lua`).
+
+## Develop
+
+```sh
+nvim --headless --clean -u NONE -l tests/run.lua
+```
+
+Every push to `main` is tagged and released, with the version taken from the
+commit messages: `feat!:` major, `feat:` minor, `fix:` and unprefixed patch;
+`chore:`, `docs:`, `ci:` and `test:` alone release nothing.
