@@ -47,7 +47,8 @@ Press `?` in a review for every key. The main ones:
 | `v` | submit a review |
 | `<Tab>`, `q` | switch between tree and diff, close |
 
-In the tree, viewed files are green and partly viewed directories amber.
+The diff shows the file under the cursor in the tree; `<CR>` goes to it. Viewed
+files are green and partly viewed directories amber.
 `<CR>` on an "unchanged lines" row shows the whole file.
 
 In the comment window `:w` or `<C-s>` sends and `q` cancels. Comments are posted

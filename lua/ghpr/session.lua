@@ -183,12 +183,29 @@ function M.open(repo, number)
       end
     end,
   })
+  api.nvim_create_autocmd("WinScrolled", {
+    group = s.group,
+    callback = function()
+      if not s.split then
+        return
+      end
+      -- When both moved, the focused one leads.
+      for _, win in ipairs({ s:diff_win(), s.left_win, s.main_win }) do
+        local by = vim.v.event[tostring(win)]
+        if by and (by.topline ~= 0 or by.topfill ~= 0) and not s:was_aligned(win) then
+          return s:align(win)
+        end
+      end
+    end,
+  })
   api.nvim_create_autocmd("CursorMoved", {
     group = s.group,
     callback = function(ev)
       if ev.buf == s.tree_buf then
         s:mark_tree()
+        s:follow_tree()
       elseif ev.buf == s.main_buf or ev.buf == s.left_buf then
+        s:align_cursor()
         s:mark_row()
       end
     end,
@@ -423,8 +440,10 @@ function Session:layout()
       -- The gutter shows the start of headers, which is concealed in the text.
       conceallevel = 2,
       concealcursor = "nvic",
-      scrollbind = self.split,
-      cursorbind = self.split,
+      -- See align(). The options lose the mouse wheel over the other window,
+      -- and keep any offset there once was.
+      scrollbind = false,
+      cursorbind = false,
       statuscolumn = STATUSCOLUMN,
       winhighlight = "Normal:GhprNormal,NormalNC:GhprNormal,EndOfBuffer:GhprPanel,WinSeparator:GhprBorder,SignColumn:GhprNormal",
       fillchars = "eob: ,vert: ",
@@ -474,7 +493,51 @@ function Session:goto_row(row)
       end)
     end
   end
+  self:align(self:diff_win())
   self:mark_row()
+end
+
+-- The other window side by side, or nil.
+function Session:other_win(win)
+  local other = win == self.left_win and self.main_win or self.left_win
+  if self.split and valid_win(win) and valid_win(other) then
+    return other
+  end
+end
+
+-- Side by side, scrolls the other window to where this one is.
+function Session:align(from)
+  local to = self:other_win(from)
+  if not to then
+    return
+  end
+  local a, b = api.nvim_win_call(from, vim.fn.winsaveview), api.nvim_win_call(to, vim.fn.winsaveview)
+  if a.topline ~= b.topline or a.topfill ~= b.topfill then
+    api.nvim_win_call(to, function()
+      vim.fn.winrestview({ topline = a.topline, topfill = a.topfill, lnum = a.lnum })
+    end)
+    self.aligned = { win = to, topline = a.topline, topfill = a.topfill }
+  end
+end
+
+-- Side by side, puts the other window's cursor where the current one's is.
+function Session:align_cursor()
+  local from = api.nvim_get_current_win()
+  local to = (from == self.main_win or from == self.left_win) and self:other_win(from)
+  if to then
+    local at = api.nvim_win_get_cursor(from)
+    api.nvim_win_set_cursor(to, { math.min(at[1], #self.rows), at[2] })
+  end
+end
+
+-- Whether a window is only where align() put it, rather than scrolled there.
+function Session:was_aligned(win)
+  local at = self.aligned
+  if not at or at.win ~= win then
+    return false
+  end
+  local view = api.nvim_win_call(win, vim.fn.winsaveview)
+  return view.topline == at.topline and view.topfill == at.topfill
 end
 
 -- Marks the row of the cursor, and lights up the rail along its hunk.
@@ -531,7 +594,8 @@ function Session:position()
   end
 end
 
--- opts.pos: { side, num } to put the cursor on; opts.thread: "first" or "last"
+-- opts.pos: { side, num } to put the cursor on; opts.thread: "first" or "last";
+-- opts.passing: the file may be left again at once, so wait before fetching it
 function Session:show_file(index, opts)
   opts = opts or {}
   self.file = index
@@ -539,7 +603,22 @@ function Session:show_file(index, opts)
   self:render(opts)
   self:reveal(self:current().path)
   self:draw_tree()
-  self:load_contents()
+  if not opts.passing then
+    return self:load_contents()
+  end
+  vim.defer_fn(function()
+    if not self.closed and self.file == index then
+      self:load_contents()
+    end
+  end, 150)
+end
+
+-- Shows the file under the tree's cursor in the diff.
+function Session:follow_tree()
+  local node = self:in_tree() and self:tree_node()
+  if node and node.index and node.index ~= self.file then
+    self:show_file(node.index, { passing = true })
+  end
 end
 
 -- The two versions of the current file: for colours and the full-file view.
@@ -1754,7 +1833,7 @@ local labels = {
   notes = "List your notes",
   threads = "List the review threads",
   focus = "Switch between tree and diff",
-  open = "Open the file / fold the directory",
+  open = "Go to the file / fold the directory",
   collapse = "Fold the directory",
   collapse_all = "Fold everything",
   expand_all = "Unfold everything",
@@ -1822,7 +1901,10 @@ function Session:open()
     self.collapsed[node.path] = not self.collapsed[node.path] or nil
     return self:draw_tree(node.path)
   end
-  self:show_file(node.index)
+  if node.index ~= self.file then
+    self:show_file(node.index)
+  end
+  self:layout()
   api.nvim_set_current_win(self.main_win)
 end
 

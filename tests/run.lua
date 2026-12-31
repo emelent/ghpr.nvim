@@ -129,6 +129,8 @@ end)
 -- The whole UI against a fake GitHub.
 local calls = {}
 local function fake()
+  local none = vim.fn.tempname() -- no notes, and never the user's own
+  require("ghpr.notes").file = function() return none end
   local function thread(id, line, extra)
     return vim.tbl_extend("force", { id = id, path = "src/app/main.lua", line = line, side = "RIGHT", resolved = false,
       comments = { { id = 7, author = "me", body = "hello **there**", created = "2026-01-02T03:04:05Z" } } }, extra or {})
@@ -348,6 +350,57 @@ test("notes", function()
   check(vim.api.nvim_buf_get_lines(0, 0, -1, false), { "keep me" }, "the text comes back")
   check(vim.fn.readfile(file), { "{broken" }, "an unreadable file is left alone")
   vim.cmd("stopinsert | close!")
+  s:quit()
+end)
+
+test("the diff follows the tree", function()
+  fake()
+  local fetched, content = {}, gh.content
+  gh.content = function(r, root, sha, path, cb) fetched[path] = true; content(r, root, sha, path, cb) end
+  local s = require("ghpr").open("o/r", 1)
+  local function move(path)
+    vim.api.nvim_win_set_cursor(s.tree_win, { s:tree_row(path), 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = s.tree_buf })
+  end
+  press("<Tab>")
+  check(vim.api.nvim_get_current_win(), s.tree_win)
+  move("café.txt")
+  check(s:current().path, "café.txt")
+  check(vim.api.nvim_get_current_win(), s.tree_win, "focus stays in the tree")
+  check(s:tree_node().path, "café.txt")
+  move("new name.md")
+  vim.wait(300)
+  check({ fetched["café.txt"], fetched["new name.md"] }, { nil, true }, "files passed by are not fetched")
+  move("src/app")
+  check(s:current().path, "new name.md", "a directory changes nothing")
+  move("src/app/main.lua")
+  s:goto_row(6)
+  press("<CR>")
+  check({ vim.api.nvim_get_current_win(), s:cursor_row() }, { s.main_win, 6 }, "<CR> keeps the place")
+  s:quit()
+end)
+
+test("side by side stays level", function()
+  fake()
+  local old, new = {}, {}
+  for i = 1, 300 do old[i] = " line " .. i; new[i] = old[i] end
+  gh.files = function(_, _, cb)
+    cb(nil, diff.parse("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,300 +1,301 @@\n+first\n" .. table.concat(old, "\n") .. "\n"))
+  end
+  local s = require("ghpr").open("o/r", 1)
+  local function top(win) return vim.api.nvim_win_call(win, function() return vim.fn.winsaveview().topline end) end
+  local function level(what) check(top(s.left_win), top(s.main_win), what) end
+  s:goto_row(150)
+  press("s")
+  press("s")
+  press("s")
+  level("after toggling")
+  for _, win in ipairs({ s.left_win, s.main_win }) do -- as the wheel does
+    vim.api.nvim_win_call(win, function() vim.fn.winrestview({ topline = 40, lnum = 50 }) end)
+    s:align(win)
+    check({ top(s.left_win), top(s.main_win) }, { 40, 40 })
+    s:goto_row(200)
+  end
   s:quit()
 end)
 
