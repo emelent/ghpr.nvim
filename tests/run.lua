@@ -128,11 +128,12 @@ local function press(keys) vim.api.nvim_feedkeys(vim.keycode(keys), "mtx", false
 
 test("review session", function()
   fake()
+  local said = {}
+  vim.notify = function(msg, level) if level == vim.log.levels.ERROR then error(msg) end said[#said + 1] = msg end
   local s = require("ghpr").open("o/r", 1)
   local function goto_line(side, num) vim.api.nvim_set_current_win(s.main_win); s:goto_row(diff.find_row(s.rows, side, num)) end
   check(s:current().path, "src/app/main.lua")
-  local header = table.concat(vim.api.nvim_buf_get_lines(s.tree_buf, 0, 6, false), "\n")
-  check(header:find("branch not checked out", 1, true) ~= nil, true, "warning in the header")
+  check(said, {}, "opening a review warns about nothing")
   check(#s.placed[1], 1, "outdated thread sits on the file row")
   local ns = vim.api.nvim_get_namespaces()
   check(#vim.api.nvim_buf_get_extmarks(s.main_buf, ns.ghpr_syntax, 0, -1, {}) > 5, true, "syntax colours")
@@ -179,6 +180,9 @@ test("review session", function()
   check(s.left_win, nil)
 
   local root = vim.fn.tempname()
+  s.root = root
+  press("o")
+  check(said[#said], "Can't open main.lua, it is not in your checkout, run: gh pr checkout 1")
   vim.fn.mkdir(root .. "/src/app", "p")
   vim.fn.writefile(diff.split_lines(after), root .. "/src/app/main.lua")
   s.root = root
@@ -187,9 +191,16 @@ test("review session", function()
     press("o")
     check(vim.fn.expand("%:t"), "main.lua", "o opens the file")
     check({ vim.fn.line("."), vim.bo.buftype, vim.bo.modifiable }, { case[3], "", true })
+    check(said[#said], "This may not match the diff, run: gh pr checkout 1")
     vim.cmd("tabclose")
     check(vim.api.nvim_get_current_tabpage(), s.tab, "back in the review")
   end
+
+  local before_open = #said
+  gh.checkout_state = function(_, _, cb) cb("ok") end
+  press("o")
+  check(#said, before_open, "no warning on the right branch")
+  vim.cmd("tabclose")
 
   goto_line("RIGHT", 2)
   press("]t")

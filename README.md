@@ -19,8 +19,9 @@ a recent Neovim (tested on 0.13). With lazy.nvim:
 ## Use
 
 Check out the pull request's branch first (`gh pr checkout 42`). The diff itself
-comes from GitHub, but `o` opens your working copy, so it only matches on that
-branch. ghpr warns when it is not checked out, or is behind.
+comes from GitHub and works without it, but `o` opens the file in your working
+copy: on another branch it may not open, or may not match the diff. ghpr tells
+you when that happens.
 
 ```
 :Ghpr                 pick from this repository's open pull requests
